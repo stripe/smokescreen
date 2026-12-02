@@ -45,29 +45,30 @@ const (
 )
 
 const (
-	LogFieldID               = "id"
-	LogFieldOutLocalAddr     = "outbound_local_addr"
-	LogFieldOutRemoteAddr    = "outbound_remote_addr"
-	LogFieldInRemoteAddr     = "inbound_remote_addr"
-	LogFieldProxyType        = "proxy_type"
-	LogFieldRequestedHost    = "requested_host"
-	LogFieldStartTime        = "start_time"
-	LogFieldTraceID          = "trace_id"
-	LogFieldInRemoteX509CN   = "inbound_remote_x509_cn"
-	LogFieldInRemoteX509OU   = "inbound_remote_x509_ou"
-	LogFieldRole             = "role"
-	LogFieldProject          = "project"
-	LogFieldContentLength    = "content_length"
-	LogFieldDecisionReason   = "decision_reason"
-	LogFieldEnforceWouldDeny = "enforce_would_deny"
-	LogFieldAllow            = "allow"
-	LogFieldError            = "error"
-	CanonicalProxyDecision   = "CANONICAL-PROXY-DECISION"
-	LogFieldConnEstablishMS  = "conn_establish_time_ms"
-	LogFieldDNSLookupTime    = "dns_lookup_time_ms"
-	LogMitmReqUrl            = "mitm_req_url"
-	LogMitmReqMethod         = "mitm_req_method"
-	LogMitmReqHeaders        = "mitm_req_headers"
+	LogFieldID                   = "id"
+	LogFieldOutLocalAddr         = "outbound_local_addr"
+	LogFieldOutRemoteAddr        = "outbound_remote_addr"
+	LogFieldInRemoteAddr         = "inbound_remote_addr"
+	LogFieldProxyType            = "proxy_type"
+	LogFieldRequestedHost        = "requested_host"
+	LogFieldEvaluatedDestination = "evaluated_destination"
+	LogFieldStartTime            = "start_time"
+	LogFieldTraceID              = "trace_id"
+	LogFieldInRemoteX509CN       = "inbound_remote_x509_cn"
+	LogFieldInRemoteX509OU       = "inbound_remote_x509_ou"
+	LogFieldRole                 = "role"
+	LogFieldProject              = "project"
+	LogFieldContentLength        = "content_length"
+	LogFieldDecisionReason       = "decision_reason"
+	LogFieldEnforceWouldDeny     = "enforce_would_deny"
+	LogFieldAllow                = "allow"
+	LogFieldError                = "error"
+	CanonicalProxyDecision       = "CANONICAL-PROXY-DECISION"
+	LogFieldConnEstablishMS      = "conn_establish_time_ms"
+	LogFieldDNSLookupTime        = "dns_lookup_time_ms"
+	LogMitmReqUrl                = "mitm_req_url"
+	LogMitmReqMethod             = "mitm_req_method"
+	LogMitmReqHeaders            = "mitm_req_headers"
 )
 
 type ipType int
@@ -879,7 +880,19 @@ func BuildProxy(config *Config) *goproxy.ProxyHttpServer {
 			return req, rejectResponse(pctx, pctx.Error)
 		}
 		// Build an address parsable by net.ResolveTCPAddr
-		destination, err := hostport.NewWithScheme(req.Host, req.URL.Scheme, false)
+		var destination hostport.HostPort
+		var err error
+		if sctx.isConnectMitm {
+			// The transport dials req.URL, so the ACL must be evaluated for that
+			// destination, and it must agree with the HTTP authority (req.Host).
+			destination, err = mitmDestination(req)
+			if err == nil {
+				sctx.RequestedHost = destination.String()
+				sctx.Logger = sctx.Logger.WithField(LogFieldEvaluatedDestination, destination.String())
+			}
+		} else {
+			destination, err = hostport.NewWithScheme(req.Host, req.URL.Scheme, false)
+		}
 		if err != nil {
 			pctx.Error = denyError{err}
 			return req, rejectResponse(pctx, pctx.Error)
@@ -907,6 +920,21 @@ func BuildProxy(config *Config) *goproxy.ProxyHttpServer {
 			if err != nil {
 				pctx.Error = denyError{err}
 				return req, rejectResponse(pctx, pctx.Error)
+			}
+		}
+
+		if sctx.isConnectMitm {
+			// The approved destination must survive any request mutation.
+			approved, err := mitmDestination(req)
+			if err != nil || approved != destination {
+				pctx.Error = denyError{errors.New("MITM request destination changed after authorization")}
+				return req, rejectResponse(pctx, pctx.Error)
+			}
+			// Destination-scoped headers come from this request's approved policy.
+			if mitm := sctx.Decision.MitmConfig; mitm != nil {
+				for k, v := range mitm.AddHeaders {
+					req.Header.Set(k, v)
+				}
 			}
 		}
 
@@ -1035,6 +1063,35 @@ func extractContextLogFields(pctx *goproxy.ProxyCtx, sctx *SmokescreenContext) l
 	return fields
 }
 
+// mitmDestination returns the normalized destination of a request forwarded
+// over a MITM'd CONNECT tunnel. It is derived from the outbound URL, which is
+// what the transport dials, and must agree with the HTTP authority (req.Host)
+// on hostname and effective port. Anything else is rejected.
+func mitmDestination(req *http.Request) (hostport.HostPort, error) {
+	var zero hostport.HostPort
+	if req == nil || req.URL == nil {
+		return zero, errors.New("could not determine destination URL")
+	}
+	if req.URL.Scheme != "https" {
+		return zero, errors.New("MITM request has unsupported URL scheme")
+	}
+	if req.URL.Host == "" || req.Host == "" {
+		return zero, errors.New("MITM request is missing destination host")
+	}
+	urlDest, err := hostport.NewWithScheme(req.URL.Host, req.URL.Scheme, false)
+	if err != nil {
+		return zero, err
+	}
+	hostDest, err := hostport.NewWithScheme(req.Host, req.URL.Scheme, false)
+	if err != nil {
+		return zero, err
+	}
+	if urlDest != hostDest {
+		return zero, errors.New("MITM request URL and Host header disagree")
+	}
+	return urlDest, nil
+}
+
 func handleConnect(config *Config, pctx *goproxy.ProxyCtx) (*goproxy.ConnectAction, string, error) {
 	sctx := pctx.UserData.(*SmokescreenContext)
 
@@ -1081,22 +1138,12 @@ func handleConnect(config *Config, pctx *goproxy.ProxyCtx) (*goproxy.ConnectActi
 			sctx.Decision.Reason = deny.Error()
 			return nil, "", deny
 		}
-		mitm := sctx.Decision.MitmConfig
 
-		var mitmMutateRequest func(req *http.Request, ctx *goproxy.ProxyCtx)
-
-		if len(mitm.AddHeaders) > 0 {
-			mitmMutateRequest = func(req *http.Request, ctx *goproxy.ProxyCtx) {
-				for k, v := range mitm.AddHeaders {
-					req.Header.Set(k, v)
-				}
-			}
-		}
-
+		// Destination-scoped headers are applied per inner request, after that
+		// request's destination is authorized.
 		connectAction = &goproxy.ConnectAction{
-			Action:            goproxy.ConnectMitm,
-			TLSConfig:         config.MitmTLSConfig,
-			MitmMutateRequest: mitmMutateRequest,
+			Action:    goproxy.ConnectMitm,
+			TLSConfig: config.MitmTLSConfig,
 		}
 	}
 
