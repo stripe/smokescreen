@@ -1312,6 +1312,9 @@ func runServer(config *Config, server *http.Server, listener net.Listener, quit 
 		config.StatsServer = StartStatsServer(config)
 	}
 
+	// Only runs when CRL files are configured.
+	defer config.startCrlWatcher()()
+
 	graceful := true
 	kill := make(chan os.Signal, 1)
 	signal.Notify(kill, syscall.SIGUSR2, syscall.SIGTERM, syscall.SIGHUP)

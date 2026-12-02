@@ -147,6 +147,10 @@ func NewConfiguration(args []string, logger *slog.Logger) (*smokescreen.Config, 
 			Name:  "tls-crl-file",
 			Usage: "Verify validity of client certificates against Certificate Revocation List from `FILE`",
 		},
+		&cli.DurationFlag{
+			Name:  "tls-crl-reload-interval",
+			Usage: "Check the CRL files for changes every `DURATION` and reload them if they changed (default 5m, negative disables)",
+		},
 		&cli.StringFlag{
 			Name:  "additional-error-message-on-deny",
 			Usage: "Display `MESSAGE` in the HTTP response if proxying request is denied",
@@ -390,6 +394,9 @@ func NewConfiguration(args []string, logger *slog.Logger) (*smokescreen.Config, 
 
 		// SetupCrls must be called after SetupTls because it needs the CA map
 		// populated by SetupTls to verify CRL signatures.
+		if c.IsSet("tls-crl-reload-interval") {
+			conf.CrlReloadInterval = c.Duration("tls-crl-reload-interval")
+		}
 		if c.IsSet("tls-crl-file") {
 			if err := conf.SetupCrls(c.StringSlice("tls-crl-file")); err != nil {
 				return err

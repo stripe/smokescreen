@@ -21,6 +21,8 @@ type yamlConfigTls struct {
 	KeyFile       string   `yaml:"key_file"`
 	ClientCAFiles []string `yaml:"client_ca_files"`
 	CRLFiles      []string `yaml:"crl_files"`
+	// Pointer to tell unset from explicit.
+	CRLReloadInterval *time.Duration `yaml:"crl_reload_interval"`
 }
 
 // Port and ExitTimeout use a pointer so we can distinguish unset vs explicit
@@ -200,6 +202,10 @@ func (c *Config) UnmarshalYAML(unmarshal func(interface{}) error) error {
 		err = c.SetupTls(yc.Tls.CertFile, key_file, yc.Tls.ClientCAFiles)
 		if err != nil {
 			return err
+		}
+
+		if yc.Tls.CRLReloadInterval != nil {
+			c.CrlReloadInterval = *yc.Tls.CRLReloadInterval
 		}
 
 		err = c.SetupCrls(yc.Tls.CRLFiles)
