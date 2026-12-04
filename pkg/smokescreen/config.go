@@ -18,6 +18,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -90,19 +91,24 @@ type Config struct {
 	Port     uint16
 	Listener net.Listener
 	// MostSpecificIPRules selects longest-prefix precedence; false preserves allow-first.
-	MostSpecificIPRules          bool
-	DenyRanges                   []RuleRange
-	AllowRanges                  []RuleRange
-	Resolver                     Resolver
-	ConnectTimeout               time.Duration
-	ExitTimeout                  time.Duration
-	MetricsClient                metrics.MetricsClientInterface
-	globalMetricTags             map[string]string
-	EgressACL                    acl.Decider
-	SupportProxyProtocol         bool
-	TlsConfig                    *tls.Config
-	CrlByAuthorityKeyId          map[string]*pkix.CertificateList
-	revokedCertSerials           map[string]map[string]bool
+	MostSpecificIPRules  bool
+	DenyRanges           []RuleRange
+	AllowRanges          []RuleRange
+	Resolver             Resolver
+	ConnectTimeout       time.Duration
+	ExitTimeout          time.Duration
+	MetricsClient        metrics.MetricsClientInterface
+	globalMetricTags     map[string]string
+	EgressACL            acl.Decider
+	SupportProxyProtocol bool
+	TlsConfig            *tls.Config
+	CrlByAuthorityKeyId  map[string]*pkix.CertificateList
+	revokedCertSerials   map[string]map[string]bool
+	// CrlReloadInterval is how often CRL files are checked for changes (0 = 5m, <0 = off).
+	CrlReloadInterval            time.Duration
+	crlMu                        sync.RWMutex // guards the CRL fields below and CrlByAuthorityKeyId/revokedCertSerials
+	crlFiles                     []string
+	crlStats                     map[string]os.FileInfo
 	RoleFromRequest              func(subject *http.Request) (string, error)
 	clientCasBySubjectKeyId      map[string]*x509.Certificate
 	AdditionalErrorMessageOnDeny string
@@ -526,16 +532,50 @@ func getAllLocalIPs(logger *slog.Logger) ([]net.IP, error) {
 
 func (config *Config) SetupCrls(crlFiles []string) error {
 	config.Log = logging.OrDefault(config.Log)
+	crls, serials, stats, err := config.loadCrls(crlFiles)
+	if err != nil {
+		return err
+	}
+
+	config.crlMu.Lock()
+	config.CrlByAuthorityKeyId = crls
+	config.revokedCertSerials = serials
+	config.crlFiles = append([]string(nil), crlFiles...)
+	config.crlStats = stats
+	config.crlMu.Unlock()
+
+	// Verify that all CAs loaded have a CRL
+	for k := range config.clientCasBySubjectKeyId {
+		_, ok := crls[k]
+		if !ok {
+			config.Log.Info(fmt.Sprintf("warn: no CRL loaded for Authority ID '%s'\n", hex.EncodeToString([]byte(k))))
+		}
+	}
+	return nil
+}
+
+// loadCrls verifies every CRL file and returns new maps, leaving config untouched.
+func (config *Config) loadCrls(crlFiles []string) (map[string]*pkix.CertificateList, map[string]map[string]bool, map[string]os.FileInfo, error) {
+	crls := make(map[string]*pkix.CertificateList)
+	serials := make(map[string]map[string]bool)
+	stats := make(map[string]os.FileInfo, len(crlFiles))
 	for _, crlFile := range crlFiles {
+		// Stat before reading so a change during the read is seen next check.
+		info, err := os.Stat(crlFile)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		stats[crlFile] = info
+
 		crlBytes, err := os.ReadFile(crlFile)
 		if err != nil {
-			return err
+			return nil, nil, nil, err
 		}
 
 		//lint:ignore SA1019 CrlByAuthorityKeyId exposes *pkix.CertificateList; migrating to x509.RevocationList changes public API.
 		certList, err := x509.ParseCRL(crlBytes)
 		if err != nil {
-			return fmt.Errorf("failed to parse CRL %q: %w", crlFile, err)
+			return nil, nil, nil, fmt.Errorf("failed to parse CRL %q: %w", crlFile, err)
 		}
 
 		// find the X509v3 Authority Key Identifier in the extensions (2.5.29.35)
@@ -547,50 +587,119 @@ func (config *Config) SetupCrls(crlFiles []string) error {
 				var crlAuthorityKey authKeyId
 				_, err := asn1.Unmarshal(v.Value, &crlAuthorityKey)
 				if err != nil {
-					return fmt.Errorf("failed to parse Authority Key Identifier in CRL %q: %w", crlFile, err)
+					return nil, nil, nil, fmt.Errorf("failed to parse Authority Key Identifier in CRL %q: %w", crlFile, err)
 				}
 				crlIssuerId = string(crlAuthorityKey.Id)
 				break
 			}
 		}
 		if crlIssuerId == "" {
-			return fmt.Errorf("CRL %q has no Authority Key Identifier", crlFile)
+			return nil, nil, nil, fmt.Errorf("CRL %q has no Authority Key Identifier", crlFile)
 		}
 
 		// Make sure we have a CA for this CRL or warn
 		caCert, ok := config.clientCasBySubjectKeyId[crlIssuerId]
 
 		if !ok {
-			return fmt.Errorf("CRL %q has Authority Key Identifier %q, but no matching client CA is loaded", crlFile, hex.EncodeToString([]byte(crlIssuerId)))
+			return nil, nil, nil, fmt.Errorf("CRL %q has Authority Key Identifier %q, but no matching client CA is loaded", crlFile, hex.EncodeToString([]byte(crlIssuerId)))
 		}
 
 		// At this point, we have the CA certificate and the CRL. All that's left before evicting the CRL we currently trust is to verify the new CRL's signature
 		//lint:ignore SA1019 see ParseCRL above.
 		err = caCert.CheckCRLSignature(certList)
 		if err != nil {
-			return fmt.Errorf("failed to verify signature for CRL %q: %w", crlFile, err)
+			return nil, nil, nil, fmt.Errorf("failed to verify signature for CRL %q: %w", crlFile, err)
 		}
 
 		// At this point, we have a new CRL which we trust. Let's evict the old one.
-		config.CrlByAuthorityKeyId[crlIssuerId] = certList
+		crls[crlIssuerId] = certList
 
 		serialSet := make(map[string]bool, len(certList.TBSCertList.RevokedCertificates))
 		for _, revoked := range certList.TBSCertList.RevokedCertificates {
 			serialSet[revoked.SerialNumber.String()] = true
 		}
-		config.revokedCertSerials[crlIssuerId] = serialSet
+		serials[crlIssuerId] = serialSet
+
+		if next := certList.TBSCertList.NextUpdate; !next.IsZero() && time.Now().After(next) {
+			config.Log.Warn("CRL is past its NextUpdate time and may be stale",
+				slog.String("crl_file", crlFile),
+				slog.Time("next_update", next))
+		}
 
 		config.Log.Info(fmt.Sprintf("info: Loaded CRL for Authority ID '%s'\n", hex.EncodeToString([]byte(crlIssuerId))))
 	}
+	return crls, serials, stats, nil
+}
 
-	// Verify that all CAs loaded have a CRL
-	for k := range config.clientCasBySubjectKeyId {
-		_, ok := config.CrlByAuthorityKeyId[k]
-		if !ok {
-			config.Log.Info(fmt.Sprintf("warn: no CRL loaded for Authority ID '%s'\n", hex.EncodeToString([]byte(k))))
+const defaultCrlReloadInterval = 5 * time.Minute
+
+// startCrlWatcher reloads changed CRL files. It starts nothing unless CRL files are configured.
+func (config *Config) startCrlWatcher() (stop func()) {
+	config.crlMu.RLock()
+	configured := len(config.crlFiles) > 0
+	config.crlMu.RUnlock()
+	if !configured || config.CrlReloadInterval < 0 {
+		return func() {}
+	}
+
+	interval := config.CrlReloadInterval
+	if interval == 0 {
+		interval = defaultCrlReloadInterval
+	}
+
+	done := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				config.reloadCrlsIfChanged()
+			case <-done:
+				return
+			}
+		}
+	}()
+	return func() { close(done) }
+}
+
+// reloadCrlsIfChanged reloads CRLs if a file changed; on failure it keeps the old ones and retries.
+func (config *Config) reloadCrlsIfChanged() {
+	config.crlMu.RLock()
+	files, prev := config.crlFiles, config.crlStats
+	config.crlMu.RUnlock()
+
+	if !config.crlFilesChanged(files, prev) {
+		return
+	}
+
+	crls, serials, stats, err := config.loadCrls(files)
+	if err != nil {
+		config.Log.Error("failed to reload CRLs, keeping the previous ones", slog.String(LogFieldError, logging.Error(err)))
+		return
+	}
+
+	config.crlMu.Lock()
+	config.CrlByAuthorityKeyId = crls
+	config.revokedCertSerials = serials
+	config.crlStats = stats
+	config.crlMu.Unlock()
+	config.Log.Info("reloaded CRLs", slog.Int("crl_files", len(files)))
+}
+
+func (config *Config) crlFilesChanged(files []string, prev map[string]os.FileInfo) bool {
+	for _, f := range files {
+		cur, err := os.Stat(f)
+		if err != nil {
+			config.Log.Warn("cannot stat CRL file", slog.String("crl_file", f), slog.String(LogFieldError, logging.Error(err)))
+			continue
+		}
+		old := prev[f]
+		if old == nil || !os.SameFile(old, cur) || !old.ModTime().Equal(cur.ModTime()) || old.Size() != cur.Size() {
+			return true
 		}
 	}
-	return nil
+	return false
 }
 
 func (config *Config) SetupStatsdWithNamespace(addr, namespace string) error {
@@ -764,7 +873,12 @@ func (config *Config) SetupTls(certFile, keyFile string, clientCAFiles []string)
 		ClientAuth:   clientAuth,
 		ClientCAs:    clientCAs,
 		VerifyConnection: func(cs tls.ConnectionState) error {
-			if len(config.revokedCertSerials) == 0 || len(cs.VerifiedChains) == 0 {
+			// Reloads swap the whole map, so this snapshot is safe to read unlocked.
+			config.crlMu.RLock()
+			revokedCertSerials := config.revokedCertSerials
+			config.crlMu.RUnlock()
+
+			if len(revokedCertSerials) == 0 || len(cs.VerifiedChains) == 0 {
 				return nil
 			}
 
@@ -781,7 +895,7 @@ func (config *Config) SetupTls(certFile, keyFile string, clientCAFiles []string)
 					cert := chain[i]
 					issuer := chain[i+1]
 
-					serials, ok := config.revokedCertSerials[string(issuer.SubjectKeyId)]
+					serials, ok := revokedCertSerials[string(issuer.SubjectKeyId)]
 					if !ok {
 						continue
 					}

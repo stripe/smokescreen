@@ -20,7 +20,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	fmt.Printf("Parsed configuration:\n\n%#v\n\n", *config)
+	fmt.Printf("Parsed configuration:\n\n%#v\n\n", config)
 
 	os.Exit(0)
 }

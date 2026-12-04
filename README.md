@@ -123,6 +123,7 @@ current CLI reference. Here are the available options:
    --tls-server-bundle-file FILE               Authenticate to clients using key and certs from FILE
    --tls-client-ca-file FILE                   Validate client certificates using Certificate Authority from FILE
    --tls-crl-file FILE                         Verify validity of client certificates against Certificate Revocation List from FILE
+   --tls-crl-reload-interval DURATION          Check the CRL files for changes every DURATION and reload them if they changed (default: 5m, negative disables)
    --additional-error-message-on-deny MESSAGE  Display MESSAGE in the HTTP response if proxying request is denied
    --disable-acl-policy-action POLICY ACTION   Disable usage of a POLICY ACTION such as "open" in the egress ACL
    --acl-compat                                Let service allow entries win over global.deny without override_global_policy, and warn (default: false)
