@@ -178,13 +178,10 @@ func (c *Config) UnmarshalYAML(unmarshal func(interface{}) error) error {
 	}
 
 	if yc.StatsSocketFileMode != "" {
-		filemode, err := strconv.ParseInt(yc.StatsSocketFileMode, 8, 9)
-
+		filemode, err := strconv.ParseUint(yc.StatsSocketFileMode, 8, 9)
 		if err != nil {
-			c.Log.Error(logging.Error(err))
-			os.Exit(1)
+			return fmt.Errorf("invalid stats_socket_file_mode %q: %w", yc.StatsSocketFileMode, err)
 		}
-
 		c.StatsSocketFileMode = os.FileMode(filemode)
 	}
 

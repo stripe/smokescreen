@@ -334,3 +334,65 @@ func TestNewConfigurationResolverAddresses(t *testing.T) {
 		})
 	}
 }
+
+func TestNewConfigurationStatsSocketFileMode(t *testing.T) {
+	tests := []struct {
+		name    string
+		yaml    string
+		flags   []string
+		want    os.FileMode
+		wantErr bool
+	}{
+		{name: "default", want: 0700},
+		{name: "omitted in YAML", yaml: "{}", want: 0700},
+		{name: "CLI default value 700", flags: []string{"--stats-socket-file-mode=700"}, want: 0700},
+		{name: "CLI leading zero 0700", flags: []string{"--stats-socket-file-mode=0700"}, want: 0700},
+		{name: "CLI 600", flags: []string{"--stats-socket-file-mode=600"}, want: 0600},
+		{name: "CLI 0660", flags: []string{"--stats-socket-file-mode=0660"}, want: 0660},
+		{name: "CLI max 777", flags: []string{"--stats-socket-file-mode=777"}, want: 0777},
+		{name: "CLI zero 0", flags: []string{"--stats-socket-file-mode=0"}, want: 0},
+		{name: "YAML quoted 700", yaml: "stats_socket_file_mode: \"700\"\n", want: 0700},
+		{name: "YAML quoted 0660", yaml: "stats_socket_file_mode: \"0660\"\n", want: 0660},
+		{name: "YAML unquoted 700", yaml: "stats_socket_file_mode: 700\n", want: 0700},
+		{name: "YAML unquoted 0660", yaml: "stats_socket_file_mode: 0660\n", want: 0660},
+		{name: "YAML max 0777", yaml: "stats_socket_file_mode: \"0777\"\n", want: 0777},
+		{
+			name:  "CLI overrides YAML",
+			yaml:  "stats_socket_file_mode: \"0600\"\n",
+			flags: []string{"--stats-socket-file-mode=0660"},
+			want:  0660,
+		},
+		{name: "CLI negative rejected", flags: []string{"--stats-socket-file-mode=-1"}, wantErr: true},
+		{name: "CLI signed plus rejected", flags: []string{"--stats-socket-file-mode=+100"}, wantErr: true},
+		{name: "CLI out of range 1000 rejected", flags: []string{"--stats-socket-file-mode=1000"}, wantErr: true},
+		{name: "CLI non-octal 800 rejected", flags: []string{"--stats-socket-file-mode=800"}, wantErr: true},
+		{name: "CLI empty rejected", flags: []string{"--stats-socket-file-mode="}, wantErr: true},
+		{name: "YAML negative rejected", yaml: "stats_socket_file_mode: \"-1\"\n", wantErr: true},
+		{name: "YAML signed plus rejected", yaml: "stats_socket_file_mode: \"+100\"\n", wantErr: true},
+		{name: "YAML out of range 1000 rejected", yaml: "stats_socket_file_mode: \"1000\"\n", wantErr: true},
+		{name: "YAML non-octal 800 rejected", yaml: "stats_socket_file_mode: \"800\"\n", wantErr: true},
+		{name: "YAML garbage rejected", yaml: "stats_socket_file_mode: not-a-mode\n", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			args := []string{"smokescreen"}
+			if tt.yaml != "" {
+				path := filepath.Join(t.TempDir(), "config.yaml")
+				require.NoError(t, os.WriteFile(path, []byte(tt.yaml), 0600))
+				args = append(args, "--config-file="+path)
+			}
+			args = append(args, tt.flags...)
+
+			config, err := NewConfiguration(args, nil)
+			if tt.wantErr {
+				require.Error(t, err)
+				require.Nil(t, config)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, config)
+			assert.Equal(t, tt.want, config.StatsSocketFileMode)
+		})
+	}
+}
