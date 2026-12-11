@@ -390,9 +390,9 @@ func (config *Config) SetResolverAddresses(resolverAddresses []string) error {
 
 	r := net.Resolver{
 		PreferGo: true,
-		Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
 			d := net.Dialer{}
-			return d.DialContext(ctx, "udp", addrs[rand.IntN(len(addrs))])
+			return d.DialContext(ctx, network, addrs[rand.IntN(len(addrs))])
 		},
 	}
 	config.Resolver = &r
