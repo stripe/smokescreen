@@ -334,3 +334,49 @@ func TestNewConfigurationResolverAddresses(t *testing.T) {
 		})
 	}
 }
+
+func TestNewConfigurationRateLimits(t *testing.T) {
+	const allLimits = "{max_concurrent_requests: 100, max_request_rate: 50, max_request_burst: 150}"
+	const defaultBurst = "{max_concurrent_requests: 100, max_request_rate: 50}"
+
+	tests := []struct {
+		name       string
+		yaml       string
+		flags      []string
+		concurrent int
+		rate       float64
+		burst      int
+		wantErr    bool
+	}{
+		{name: "default"},
+		{name: "YAML only", yaml: allLimits, concurrent: 100, rate: 50, burst: 150},
+		{name: "CLI only", flags: []string{"--max-concurrent-requests=200", "--max-request-rate=60"}, concurrent: 200, rate: 60, burst: 120},
+		{name: "CLI concurrency over YAML", yaml: allLimits, flags: []string{"--max-concurrent-requests=200"}, concurrent: 200, rate: 50, burst: 150},
+		{name: "CLI rate over YAML", yaml: allLimits, flags: []string{"--max-request-rate=60"}, concurrent: 100, rate: 60, burst: 150},
+		{name: "CLI rate over YAML with the default burst", yaml: defaultBurst, flags: []string{"--max-request-rate=60"}, concurrent: 100, rate: 60, burst: 120},
+		{name: "CLI burst over YAML", yaml: allLimits, flags: []string{"--max-request-burst=300"}, concurrent: 100, rate: 50, burst: 300},
+		{name: "CLI over every YAML limit", yaml: allLimits, flags: []string{"--max-concurrent-requests=200", "--max-request-rate=60", "--max-request-burst=300"}, concurrent: 200, rate: 60, burst: 300},
+		{name: "CLI disables the YAML concurrency limit", yaml: allLimits, flags: []string{"--max-concurrent-requests=0"}, concurrent: 0, rate: 50, burst: 150},
+		{name: "CLI burst too small for the YAML rate", yaml: allLimits, flags: []string{"--max-request-burst=50"}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			args := []string{"smokescreen"}
+			if tt.yaml != "" {
+				path := filepath.Join(t.TempDir(), "config.yaml")
+				require.NoError(t, os.WriteFile(path, []byte(tt.yaml), 0600))
+				args = append(args, "--config-file", path)
+			}
+			args = append(args, tt.flags...)
+			config, err := NewConfiguration(args, nil)
+			if tt.wantErr {
+				require.ErrorContains(t, err, "must be greater than maxRequestRate")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.concurrent, config.MaxConcurrentRequests)
+			assert.Equal(t, tt.rate, config.MaxRequestRate)
+			assert.Equal(t, tt.burst, config.MaxRequestBurst)
+		})
+	}
+}
