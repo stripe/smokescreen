@@ -411,10 +411,27 @@ func NewConfiguration(args []string, logger *slog.Logger) (*smokescreen.Config, 
 			conf.UpstreamHttpsProxyAddr = c.String("upstream-https-proxy-addr")
 		}
 
-		if c.IsSet("max-concurrent-requests") || c.IsSet("max-request-rate") {
-			maxConcurrent := c.Int("max-concurrent-requests")
-			maxRate := c.Float64("max-request-rate")
-			maxBurst := c.Int("max-request-burst")
+		if c.IsSet("max-concurrent-requests") || c.IsSet("max-request-rate") || c.IsSet("max-request-burst") {
+			// Start from the config file's limits so that each flag overrides
+			// only its own value.
+			maxConcurrent := conf.MaxConcurrentRequests
+			maxRate := conf.MaxRequestRate
+			maxBurst := conf.MaxRequestBurst
+			if maxBurst == int(maxRate*2) {
+				// The burst is the default for the config file's rate. Let
+				// SetRateLimits derive it again, in case the rate changes.
+				maxBurst = smokescreen.DefaultMaxRequestBurst
+			}
+
+			if c.IsSet("max-concurrent-requests") {
+				maxConcurrent = c.Int("max-concurrent-requests")
+			}
+			if c.IsSet("max-request-rate") {
+				maxRate = c.Float64("max-request-rate")
+			}
+			if c.IsSet("max-request-burst") {
+				maxBurst = c.Int("max-request-burst")
+			}
 			if err := conf.SetRateLimits(maxConcurrent, maxRate, maxBurst); err != nil {
 				return err
 			}
