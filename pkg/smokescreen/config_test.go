@@ -6,14 +6,17 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
+	"encoding/binary"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestVerifyConnection(t *testing.T) {
@@ -463,4 +466,112 @@ func TestResolverAddressesDial(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A DNS server sets the TC bit on a UDP answer that does not fit, and the
+// client is expected to ask again over TCP (RFC 7766).
+func TestResolverAddressesTruncatedResponseUsesTCP(t *testing.T) {
+	want := net.IPv4(192, 0, 2, 10)
+	server := startTruncatingDNSServer(t, want)
+
+	config := NewConfig()
+	if err := config.SetResolverAddresses([]string{server}); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ips, err := config.Resolver.LookupIP(ctx, "ip4", "example.com.")
+	if err != nil {
+		t.Fatalf("lookup failed after a truncated UDP response: %v", err)
+	}
+	if len(ips) != 1 || !ips[0].Equal(want) {
+		t.Fatalf("LookupIP() = %v, want [%v]", ips, want)
+	}
+}
+
+// startTruncatingDNSServer answers every UDP query with an empty, truncated
+// response and every TCP query with ip. It returns the server's address.
+func startTruncatingDNSServer(t *testing.T, ip net.IP) string {
+	t.Helper()
+
+	tcpListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { tcpListener.Close() })
+	addr := tcpListener.Addr().String()
+
+	udpConn, err := net.ListenPacket("udp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { udpConn.Close() })
+
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, peer, err := udpConn.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			udpConn.WriteTo(dnsResponse(buf[:n], nil), peer)
+		}
+	}()
+
+	go func() {
+		for {
+			conn, err := tcpListener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				// DNS over TCP prefixes each message with its length.
+				var length uint16
+				if err := binary.Read(conn, binary.BigEndian, &length); err != nil {
+					return
+				}
+				query := make([]byte, length)
+				if _, err := io.ReadFull(conn, query); err != nil {
+					return
+				}
+				response := dnsResponse(query, ip)
+				conn.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(response))), response...))
+			}()
+		}
+	}()
+
+	return addr
+}
+
+// dnsResponse answers query with an A record for ip, or with a truncated
+// response that has no answers if ip is nil.
+func dnsResponse(query []byte, ip net.IP) []byte {
+	const headerLen = 12
+
+	// The question is a list of length-prefixed labels ending in a zero byte,
+	// then a 2-byte type and a 2-byte class.
+	end := headerLen
+	for query[end] != 0 {
+		end += int(query[end]) + 1
+	}
+	end += 5
+
+	flags, answers := uint16(0x8380), uint16(0) // QR, TC, RD, RA
+	if ip != nil {
+		flags, answers = 0x8180, 1 // QR, RD, RA
+	}
+
+	response := append([]byte(nil), query[:2]...) // ID
+	for _, v := range []uint16{flags, 1, answers, 0, 0} {
+		response = binary.BigEndian.AppendUint16(response, v)
+	}
+	response = append(response, query[headerLen:end]...)
+	if ip != nil {
+		// Name (pointer to the question), type A, class IN, TTL 60s, length 4.
+		response = append(response, 0xc0, headerLen, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4)
+		response = append(response, ip.To4()...)
+	}
+	return response
 }
