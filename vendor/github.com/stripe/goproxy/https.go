@@ -135,22 +135,7 @@ func (proxy *ProxyHttpServer) handleHttps(w http.ResponseWriter, r *http.Request
 			host += ":80"
 		}
 
-		var httpsProxyString string = proxy.HttpsProxyAddr
-		if r.Header.Get(PerRequestHTTPSProxyHeaderKey) != "" {
-			httpsProxyString = r.Header.Get(PerRequestHTTPSProxyHeaderKey)
-		}
-
-		httpsProxyString, err := httpsProxyAddr(r.URL, httpsProxyString)
-		if err != nil {
-			ctx.Warnf("Error configuring HTTPS proxy err=%q url=%q", err, r.URL.String())
-		}
-
-		var targetSiteCon net.Conn
-		if httpsProxyString == "" {
-			targetSiteCon, err = proxy.connectDialContext(ctx, "tcp", host)
-		} else {
-			targetSiteCon, err = proxy.connectDialProxyWithContext(ctx, httpsProxyString, host)
-		}
+		targetSiteCon, err := proxy.dialConnectRequest(ctx, r, host)
 		if err != nil {
 			httpError(proxyClient, ctx, err)
 			return
@@ -230,7 +215,7 @@ func (proxy *ProxyHttpServer) handleHttps(w http.ResponseWriter, r *http.Request
 	case ConnectHTTPMitm:
 		proxyClient.Write([]byte("HTTP/1.0 200 OK\r\n\r\n"))
 		ctx.Logf("Assuming CONNECT is plain HTTP tunneling, mitm proxying it")
-		targetSiteCon, err := proxy.connectDial("tcp", host)
+		targetSiteCon, err := proxy.dialConnectRequest(ctx, r, host)
 		if err != nil {
 			ctx.Warnf("Error dialing to %s: %s", host, err.Error())
 			return
@@ -439,21 +424,15 @@ func copyAndClose(ctx *ProxyCtx, dst, src *net.TCPConn) {
 	src.CloseRead()
 }
 
-// dialerFromProxy gets the HttpsProxyAddr from proxy to create a dialer.
-// When the HttpsProxyAddr from proxy is empty, use the HTTPS_PROXY, https_proxy from environment variables.
-func dialerFromProxy(proxy *ProxyHttpServer) func(network, addr string) (net.Conn, error) {
-	https_proxy := proxy.HttpsProxyAddr
-	if https_proxy == "" {
-		https_proxy = os.Getenv("HTTPS_PROXY")
-		if https_proxy == "" {
-			https_proxy = os.Getenv("https_proxy")
-		}
-		if https_proxy == "" {
-			return nil
-		}
+func (proxy *ProxyHttpServer) dialerFromEnv() func(network, addr string) (net.Conn, error) {
+	httpsProxy := os.Getenv("HTTPS_PROXY")
+	if httpsProxy == "" {
+		httpsProxy = os.Getenv("https_proxy")
 	}
-
-	return proxy.NewConnectDialToProxy(https_proxy)
+	if httpsProxy == "" {
+		return nil
+	}
+	return proxy.NewConnectDialToProxy(httpsProxy)
 }
 
 func (proxy *ProxyHttpServer) NewConnectDialToProxy(https_proxy string) func(network, addr string) (net.Conn, error) {
@@ -736,28 +715,43 @@ func (proxy *ProxyHttpServer) connectDialProxyWithContext(ctx *ProxyCtx, proxyHo
 	return c, nil
 }
 
-// httpsProxyAddr function uses the address in httpsProxy parameter.
-// When the httpProxyAddr parameter is empty, uses the HTTPS_PROXY, https_proxy from environment variables.
-// httpsProxyAddr function allows goproxy to respect no_proxy env vars
-// https://github.com/stripe/goproxy/pull/5
-func httpsProxyAddr(reqURL *url.URL, httpsProxy string) (string, error) {
-	cfg := httpproxy.FromEnvironment()
-
-	if httpsProxy != "" {
-		cfg.HTTPSProxy = httpsProxy
+func (proxy *ProxyHttpServer) dialConnectRequest(ctx *ProxyCtx, req *http.Request, host string) (net.Conn, error) {
+	if ctx.ConnectAction == ConnectHTTPMitm && proxy.HttpsProxyAddr == nil && proxy.NoProxy == nil {
+		return proxy.connectDial("tcp", host)
 	}
 
-	// We only use this codepath for HTTPS CONNECT proxies so we shouldn't
-	// return anything from HTTPProxy
-	cfg.HTTPProxy = ""
+	upstream := proxy.HttpsProxyAddr
+	if addr := req.Header.Get(PerRequestHTTPSProxyHeaderKey); addr != "" {
+		upstream = &addr
+	}
+	proxyAddr, err := httpsProxyAddr(req.URL, upstream, proxy.NoProxy)
+	if err != nil {
+		ctx.Warnf("Error configuring HTTPS proxy err=%q url=%q", err, req.URL.String())
+	}
+	if proxyAddr == "" {
+		return proxy.connectDialContext(ctx, "tcp", host)
+	}
+	return proxy.connectDialProxyWithContext(ctx, proxyAddr, host)
+}
 
-	// The request URL provided to the proxy for a CONNECT request does
-	// not necessarily have an https scheme but ProxyFunc uses the scheme
-	// to determine which env var to introspect.
-	reqSchemeURL := reqURL
+// httpsProxyAddr selects the upstream for CONNECT. Nil settings inherit HTTPS_PROXY and NO_PROXY.
+func httpsProxyAddr(reqURL *url.URL, httpsProxy, noProxy *string) (string, error) {
+	cfg := httpproxy.FromEnvironment()
+	// CONNECT uses the HTTPS proxy setting, so do not fall back to HTTP_PROXY.
+	cfg.HTTPProxy = ""
+	if httpsProxy != nil {
+		cfg.HTTPSProxy = *httpsProxy
+	}
+	if noProxy != nil {
+		cfg.NoProxy = *noProxy
+	}
+
+	// A CONNECT request URL may not have an https scheme. ProxyFunc uses
+	// the scheme to decide which proxy setting to use.
+	reqSchemeURL := *reqURL
 	reqSchemeURL.Scheme = "https"
 
-	proxyURL, err := cfg.ProxyFunc()(reqSchemeURL)
+	proxyURL, err := cfg.ProxyFunc()(&reqSchemeURL)
 	if err != nil {
 		return "", err
 	}
