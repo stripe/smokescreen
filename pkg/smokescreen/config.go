@@ -157,9 +157,10 @@ type Config struct {
 	TransportMaxIdleConns        int
 	TransportMaxIdleConnsPerHost int
 
-	// These are the http and https address for the upstream proxy
+	// Upstream proxy addresses and bypass list.
 	UpstreamHttpProxyAddr  string
 	UpstreamHttpsProxyAddr string
+	UpstreamNoProxy        *string
 
 	// Used for logging connection time
 	TimeConnect bool

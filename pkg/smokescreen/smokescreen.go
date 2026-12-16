@@ -836,11 +836,17 @@ func newContext(cfg *Config, proxyType string, req *http.Request) *SmokescreenCo
 
 func BuildProxy(config *Config) *goproxy.ProxyHttpServer {
 	config.Log = logging.OrDefault(config.Log)
-	proxy := goproxy.NewProxyHttpServer(
-		goproxy.WithHttpProxyAddr(config.UpstreamHttpProxyAddr),
-		goproxy.WithHttpsProxyAddr(config.UpstreamHttpsProxyAddr),
-		goproxy.WithAddServerIpHeader(config.AddServerIpHeader),
-	)
+	opts := []goproxy.ProxyHttpServerOptions{goproxy.WithAddServerIpHeader(config.AddServerIpHeader)}
+	if addr := config.UpstreamHttpProxyAddr; addr != "" {
+		opts = append(opts, goproxy.WithHttpProxyAddr(&addr))
+	}
+	if addr := config.UpstreamHttpsProxyAddr; addr != "" {
+		opts = append(opts, goproxy.WithHttpsProxyAddr(&addr))
+	}
+	if config.UpstreamNoProxy != nil {
+		opts = append(opts, goproxy.WithNoProxy(*config.UpstreamNoProxy))
+	}
+	proxy := goproxy.NewProxyHttpServer(opts...)
 	proxy.Logger = logging.StdLogger(config.Log)
 	proxy.Verbose = false
 	proxy.KeepAcceptEncoding = true
