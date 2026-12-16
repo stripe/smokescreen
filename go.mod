@@ -11,7 +11,7 @@ require (
 	github.com/rs/xid v1.6.1-0.20260724084550-40a728ce78a4
 	github.com/sirupsen/logrus v1.10.1
 	github.com/stretchr/testify v1.12.1
-	github.com/stripe/goproxy v0.0.0-20261216143003-518a5f23b1ef
+	github.com/stripe/goproxy v0.0.0-20261216172231-6347426cd22b
 	github.com/urfave/cli/v3 v3.11.0
 	go.yaml.in/yaml/v3 v3.0.5
 	golang.org/x/net v0.64.0
