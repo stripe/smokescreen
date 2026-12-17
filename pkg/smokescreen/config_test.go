@@ -464,3 +464,53 @@ func TestResolverAddressesDial(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadConfigStatsSocketFileMode(t *testing.T) {
+	tests := []struct {
+		name    string
+		yaml    string
+		want    os.FileMode
+		wantErr bool
+	}{
+		{name: "default when omitted", yaml: "{}\n", want: DefaultStatsSocketFileMode},
+		{name: "empty string keeps default", yaml: "stats_socket_file_mode: \"\"\n", want: DefaultStatsSocketFileMode},
+		{name: "700", yaml: "stats_socket_file_mode: \"700\"\n", want: 0700},
+		{name: "0700", yaml: "stats_socket_file_mode: \"0700\"\n", want: 0700},
+		{name: "600", yaml: "stats_socket_file_mode: \"600\"\n", want: 0600},
+		{name: "0660", yaml: "stats_socket_file_mode: \"0660\"\n", want: 0660},
+		{name: "777", yaml: "stats_socket_file_mode: \"777\"\n", want: 0777},
+		{name: "0", yaml: "stats_socket_file_mode: \"0\"\n", want: 0},
+		{name: "unquoted 700", yaml: "stats_socket_file_mode: 700\n", want: 0700},
+		{name: "unquoted 0660", yaml: "stats_socket_file_mode: 0660\n", want: 0660},
+		{name: "negative rejected without exiting", yaml: "stats_socket_file_mode: \"-1\"\n", wantErr: true},
+		{name: "plus sign rejected without exiting", yaml: "stats_socket_file_mode: \"+100\"\n", wantErr: true},
+		{name: "out of 9-bit range rejected without exiting", yaml: "stats_socket_file_mode: \"1000\"\n", wantErr: true},
+		{name: "non-octal rejected without exiting", yaml: "stats_socket_file_mode: \"800\"\n", wantErr: true},
+		{name: "malformed string rejected without exiting", yaml: "stats_socket_file_mode: bogus\n", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte(tt.yaml), 0600); err != nil {
+				t.Fatalf("WriteFile() error = %v", err)
+			}
+			cfg, err := LoadConfig(path)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("LoadConfig() error = nil (got mode %#o), want error", cfg.StatsSocketFileMode)
+				}
+				if !strings.Contains(err.Error(), "stats_socket_file_mode") {
+					t.Fatalf("LoadConfig() error = %v, want error mentioning stats_socket_file_mode", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("LoadConfig() error = %v, want nil", err)
+			}
+			if cfg.StatsSocketFileMode != tt.want {
+				t.Fatalf("StatsSocketFileMode = %#o, want %#o", cfg.StatsSocketFileMode, tt.want)
+			}
+		})
+	}
+}

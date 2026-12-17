@@ -300,9 +300,10 @@ func NewConfiguration(args []string, logger *slog.Logger) (*smokescreen.Config, 
 		}
 
 		if c.IsSet("stats-socket-file-mode") {
-			filemode, err := strconv.ParseInt(c.String("stats-socket-file-mode"), 8, 9)
+			raw := c.String("stats-socket-file-mode")
+			filemode, err := strconv.ParseUint(raw, 8, 9)
 			if err != nil {
-				return err
+				return fmt.Errorf("invalid stats-socket-file-mode %q: %w", raw, err)
 			}
 			conf.StatsSocketFileMode = os.FileMode(filemode)
 		}
