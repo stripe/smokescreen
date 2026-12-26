@@ -114,8 +114,8 @@ func TestShutdownFinishesHTTPRequest(t *testing.T) {
 	requireStops(t, stopped)
 }
 
-// A CONNECT request that is still dialing at the signal becomes a tunnel
-// during shutdown. It has to be waited for as well.
+// While a request keeps the server open, a CONNECT that was still dialing at
+// the signal can become a tunnel. The server has to wait for that one too.
 func TestShutdownFinishesTunnelOpenedMeanwhile(t *testing.T) {
 	dialing, dial := make(chan struct{}), make(chan struct{})
 	proxySide, originSide := net.Pipe()
@@ -165,6 +165,38 @@ func TestShutdownGivesUpAfterExitTimeout(t *testing.T) {
 	require.NoError(t, syscall.Kill(syscall.Getpid(), syscall.SIGTERM))
 	requireStops(t, stopped)
 	require.GreaterOrEqual(t, time.Since(start), conf.ExitTimeout)
+}
+
+// Requests and tunnels share one ExitTimeout. The tunnel doesn't get a new one
+// after the wait for the request is over.
+func TestShutdownExitTimeoutCoversRequestsAndTunnels(t *testing.T) {
+	proxySide, originSide := net.Pipe()
+	defer originSide.Close()
+
+	conf := NewConfig()
+	conf.ExitTimeout = 2 * time.Second
+	conf.IdleTimeout = time.Minute // The tunnel must not count as idle.
+	conf.ProxyDialTimeout = func(ctx context.Context, network, address string, timeout time.Duration) (net.Conn, error) {
+		if address != "127.0.0.1:1" {
+			return net.DialTimeout(network, address, timeout)
+		}
+		return proxySide, nil
+	}
+	addr, stopped := startShutdownTestServer(t, conf)
+
+	tunnel, err := net.Dial("tcp", addr)
+	require.NoError(t, err)
+	defer tunnel.Close()
+	fmt.Fprint(tunnel, "CONNECT 127.0.0.1:1 HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n")
+	resp, err := http.ReadResponse(bufio.NewReader(tunnel), nil)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	startOpenRequest(t, addr)
+
+	start := time.Now()
+	require.NoError(t, syscall.Kill(syscall.Getpid(), syscall.SIGTERM))
+	requireStops(t, stopped)
+	require.Less(t, time.Since(start), 2*conf.ExitTimeout)
 }
 
 type failingListener struct{ net.Listener }
