@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -1321,6 +1322,20 @@ func runServer(config *Config, server *http.Server, listener net.Listener, quit 
 	// Only runs when CRL files are configured.
 	defer config.startCrlWatcher()()
 
+	// Client connections that have not sent a request yet.
+	var newConns sync.Map
+	server.ConnState = func(conn net.Conn, state http.ConnState) {
+		// A custom Listener can return a type that doesn't work as a map key.
+		if !reflect.ValueOf(conn).Comparable() {
+			return
+		}
+		if state == http.StateNew {
+			newConns.Store(conn, nil)
+		} else {
+			newConns.Delete(conn)
+		}
+	}
+
 	graceful := true
 	kill := make(chan os.Signal, 1)
 	signal.Notify(kill, syscall.SIGUSR2, syscall.SIGTERM, syscall.SIGHUP)
@@ -1374,6 +1389,12 @@ func runServer(config *Config, server *http.Server, listener net.Listener, quit 
 		// CONNECT tunnels, so wait for Shutdown to let other requests finish. If
 		// Serve failed on its own, Shutdown isn't running.
 		if err == http.ErrServerClosed {
+			// Shutdown gives a connection without a request 5 seconds, although
+			// the server doesn't answer new requests anymore.
+			newConns.Range(func(conn, _ any) bool {
+				conn.(net.Conn).Close()
+				return true
+			})
 			<-shutdownDone
 		}
 
