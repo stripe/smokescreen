@@ -167,6 +167,56 @@ func TestShutdownGivesUpAfterExitTimeout(t *testing.T) {
 	require.GreaterOrEqual(t, time.Since(start), conf.ExitTimeout)
 }
 
+// A client that has connected but not sent a request must not delay the exit.
+func TestShutdownClosesNewConnections(t *testing.T) {
+	addr, stopped := startShutdownTestServer(t, NewConfig())
+	conn, err := net.Dial("tcp", addr)
+	require.NoError(t, err)
+	defer conn.Close()
+	// The server has accepted the connection above once a later one is answered.
+	result, finish := startOpenRequest(t, addr)
+	finish()
+	require.Equal(t, "finished", <-result)
+
+	start := time.Now()
+	require.NoError(t, syscall.Kill(syscall.Getpid(), syscall.SIGTERM))
+	requireStops(t, stopped)
+	require.Less(t, time.Since(start), 2*time.Second)
+}
+
+type uncomparableConn struct {
+	net.Conn
+	_ []byte
+}
+type uncomparableListener struct{ net.Listener }
+
+func (l uncomparableListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	return uncomparableConn{Conn: conn}, err
+}
+
+// Connections of a custom Listener don't have to work as map keys.
+func TestShutdownWithUncomparableConn(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	conf := NewConfig()
+	require.NoError(t, conf.SetAllowRanges([]string{"127.0.0.1/32"}))
+	conf.Listener = uncomparableListener{listener}
+	conf.LocalIPs = []net.IP{}
+
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		StartWithConfig(conf, nil)
+	}()
+	result, finish := startOpenRequest(t, listener.Addr().String())
+	finish()
+	require.Equal(t, "finished", <-result)
+
+	require.NoError(t, syscall.Kill(syscall.Getpid(), syscall.SIGTERM))
+	requireStops(t, stopped)
+}
+
 // Requests and tunnels share one ExitTimeout. The tunnel doesn't get a new one
 // after the wait for the request is over.
 func TestShutdownExitTimeoutCoversRequestsAndTunnels(t *testing.T) {
