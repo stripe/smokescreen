@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -1321,10 +1322,27 @@ func runServer(config *Config, server *http.Server, listener net.Listener, quit 
 	// Only runs when CRL files are configured.
 	defer config.startCrlWatcher()()
 
+	// Client connections that have not sent a request yet.
+	var newConns sync.Map
+	server.ConnState = func(conn net.Conn, state http.ConnState) {
+		// A custom Listener can return a type that doesn't work as a map key.
+		if !reflect.ValueOf(conn).Comparable() {
+			return
+		}
+		if state == http.StateNew {
+			newConns.Store(conn, nil)
+		} else {
+			newConns.Delete(conn)
+		}
+	}
+
 	graceful := true
 	kill := make(chan os.Signal, 1)
 	signal.Notify(kill, syscall.SIGUSR2, syscall.SIGTERM, syscall.SIGHUP)
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
+
 		select {
 		case <-kill:
 			config.Log.Info("quitting gracefully")
@@ -1351,7 +1369,8 @@ func runServer(config *Config, server *http.Server, listener net.Listener, quit 
 		}
 	}()
 
-	if err := server.Serve(listener); err != http.ErrServerClosed {
+	err := server.Serve(listener)
+	if err != http.ErrServerClosed {
 		config.Log.Error(fmt.Sprintf("http serve error: %s", logging.Error(err)))
 	}
 
@@ -1360,6 +1379,25 @@ func runServer(config *Config, server *http.Server, listener net.Listener, quit 
 		// continuing in an attempt to shutdown gracefully.
 		exit := make(chan ExitStatus, 1)
 
+		// Always wait for a maximum of config.ExitTimeout
+		time.AfterFunc(config.ExitTimeout, func() {
+			config.Log.Info(fmt.Sprintf("ExitTimeout %v reached - timing out", config.ExitTimeout))
+			exit <- Timeout
+		})
+
+		// Serve returns as soon as Shutdown starts. ConnTracker only knows about
+		// CONNECT tunnels, so wait for Shutdown to let other requests finish. If
+		// Serve failed on its own, Shutdown isn't running.
+		if err == http.ErrServerClosed {
+			// Shutdown gives a connection without a request 5 seconds, although
+			// the server doesn't answer new requests anymore.
+			newConns.Range(func(conn, _ any) bool {
+				conn.(net.Conn).Close()
+				return true
+			})
+			<-shutdownDone
+		}
+
 		// This subroutine blocks until all connections close.
 		go func() {
 			config.Log.Info("Waiting for all connections to close...")
@@ -1367,12 +1405,6 @@ func runServer(config *Config, server *http.Server, listener net.Listener, quit 
 			config.Log.Info("All connections are closed. Continuing with shutdown...")
 			exit <- Closed
 		}()
-
-		// Always wait for a maximum of config.ExitTimeout
-		time.AfterFunc(config.ExitTimeout, func() {
-			config.Log.Info(fmt.Sprintf("ExitTimeout %v reached - timing out", config.ExitTimeout))
-			exit <- Timeout
-		})
 
 		// Sometimes, connections don't close and remain in the idle state. This subroutine
 		// waits until all open connections are idle before sending the exit signal.
